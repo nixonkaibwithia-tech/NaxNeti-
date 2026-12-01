@@ -844,3 +844,141 @@ def activate_mesh_session(payload: WifiAuthRequest):
         return {"status": "connected", "expires_at": end_time.isoformat()}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+# ==============================================================================
+# SPRINT 5 UPGRADE: CHAMAS, FREE APP-TO-APP CALLS, ESTATE SHOP & GAMES
+# ==============================================================================
+from pydantic import BaseModel
+from typing import Optional
+import uuid
+
+class MeshCallRequest(BaseModel):
+    user_id: str
+    caller_extension: str = "1001"
+    target_extension: str
+    call_type: str = "MESH_APP_TO_APP"
+
+class ChamaCreateRequest(BaseModel):
+    estate_id: str = "11111111-1111-1111-1111-111111111101"
+    name: str
+    description: Optional[str] = "Estate Merry-Go-Round & Savings Kitty"
+    contribution_amount: float = 500.0
+    frequency: str = "WEEKLY"
+    created_by: str = "00000000-0000-0000-0000-000000000001"
+
+class ChamaContributeRequest(BaseModel):
+    user_id: str = "00000000-0000-0000-0000-000000000001"
+    amount: float
+    phone_number: str = "254721968713"
+
+class ShopOrderRequest(BaseModel):
+    user_id: str = "00000000-0000-0000-0000-000000000001"
+    estate_id: str = "11111111-1111-1111-1111-111111111101"
+    item_name: str
+    amount: float
+    phone_number: str
+    court_house: str = "Umoja 1 Zone A"
+
+class GameScoreRequest(BaseModel):
+    user_id: str = "00000000-0000-0000-0000-000000000001"
+    player_name: str = "Nixon (Ext 1001)"
+    estate_id: str = "11111111-1111-1111-1111-111111111101"
+    score: int
+
+@app.post("/api/v1/calls/token")
+def create_mesh_call_token(req: MeshCallRequest):
+    room_id = f"naxneti-mesh-{req.caller_extension}-{req.target_extension}"
+    return {
+        "status": "CONNECTED",
+        "room_id": room_id,
+        "caller_extension": req.caller_extension,
+        "target_extension": req.target_extension,
+        "billing": "FREE_ESTATE_MESH",
+        "rate_kes_per_min": 0.0,
+        "message": f"Free Mesh Call connected: Ext {req.caller_extension} -> Ext {req.target_extension} (KSh 0.00/min)"
+    }
+
+@app.get("/v1/chamas")
+def list_estate_chamas(estate_id: str = "11111111-1111-1111-1111-111111111101"):
+    res = supabase.table("chamas").select("*").eq("estate_id", estate_id).order("created_at", desc=True).execute()
+    return {"chamas": res.data or []}
+
+@app.post("/v1/chamas")
+def create_estate_chama(req: ChamaCreateRequest):
+    chama_id = str(uuid.uuid4())
+    data = {
+        "id": chama_id,
+        "estate_id": req.estate_id,
+        "name": req.name,
+        "description": req.description,
+        "contribution_amount": req.contribution_amount,
+        "frequency": req.frequency,
+        "kitty_balance": 0.0,
+        "next_payout_member": "Nixon Kaibwithia (Ext 1001)",
+        "created_by": req.created_by,
+    }
+    res = supabase.table("chamas").insert(data).execute()
+    supabase.table("chama_members").insert({
+        "chama_id": chama_id,
+        "user_id": req.created_by,
+        "role": "CHAIRPERSON",
+        "total_contributed": 0.0,
+        "payout_position": 1,
+    }).execute()
+    return {"status": "CREATED", "chama": (res.data[0] if res.data else data)}
+
+@app.post("/v1/chamas/{chama_id}/contribute")
+def contribute_to_chama(chama_id: str, req: ChamaContributeRequest):
+    chama_res = supabase.table("chamas").select("kitty_balance,name").eq("id", chama_id).limit(1).execute()
+    current_bal = float(chama_res.data[0]["kitty_balance"]) if chama_res.data else 0.0
+    chama_name = chama_res.data[0]["name"] if chama_res.data else "Estate Chama"
+    new_bal = current_bal + req.amount
+    mpesa_ref = f"NXC{uuid.uuid4().hex[:7].upper()}"
+    supabase.table("chama_contributions").insert({
+        "chama_id": chama_id,
+        "user_id": req.user_id,
+        "amount": req.amount,
+        "mpesa_ref": mpesa_ref,
+        "status": "COMPLETED",
+    }).execute()
+    supabase.table("chamas").update({"kitty_balance": new_bal}).eq("id", chama_id).execute()
+    return {
+        "status": "SUCCESS",
+        "mpesa_ref": mpesa_ref,
+        "new_kitty_balance": new_bal,
+        "message": f"KES {req.amount:.0f} contributed to {chama_name}! Ref: {mpesa_ref}"
+    }
+
+@app.post("/v1/shop/quick-order")
+def create_quick_shop_order(req: ShopOrderRequest):
+    order_ref = f"NXS{uuid.uuid4().hex[:6].upper()}"
+    return {
+        "status": "DISPATCHED",
+        "order_ref": order_ref,
+        "eta_minutes": 18,
+        "message": f"Order {order_ref} ({req.item_name} - KES {req.amount:.0f}) dispatched to {req.court_house}! Rider ETA: 18 mins."
+    }
+
+_WEEKLY_SCORES = [
+    {"rank": 1, "player": "Nixon (Ext 1001)", "zone": "Umoja 1", "score": 1450},
+    {"rank": 2, "player": "Kamau (Ext 1004)", "zone": "Umoja 1", "score": 1280},
+    {"rank": 3, "player": "Wanjiku (Ext 1009)", "zone": "Buruburu 3", "score": 1120},
+]
+
+@app.get("/v1/games/{slug}/leaderboard")
+def get_game_leaderboard(slug: str):
+    sorted_board = sorted(_WEEKLY_SCORES, key=lambda x: x["score"], reverse=True)
+    for idx, row in enumerate(sorted_board, start=1):
+        row["rank"] = idx
+    return {"game": slug, "leaderboard": sorted_board[:10]}
+
+@app.post("/v1/games/{slug}/score")
+def submit_game_score(slug: str, req: GameScoreRequest):
+    _WEEKLY_SCORES.append({
+        "rank": 1,
+        "player": req.player_name,
+        "zone": "Umoja 1",
+        "score": req.score,
+    })
+    return get_game_leaderboard(slug)
+
