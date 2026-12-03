@@ -16,6 +16,15 @@ from pydantic import BaseModel
 from supabase import create_client, Client
 
 app = FastAPI(title="NaxNeti Telecom & Super-App Core Backend")
+from fastapi.responses import JSONResponse
+from postgrest.exceptions import APIError
+
+@app.exception_handler(APIError)
+async def supabase_api_error_handler(request: Request, exc: APIError):
+    return JSONResponse(
+        status_code=400,
+        content={"detail": getattr(exc, "message", str(exc)), "code": getattr(exc, "code", "DB_ERROR")},
+    )
 
 # -------------------------------------------------------------
 # ENVIRONMENT & CLOUD CONNECTIONS
@@ -884,6 +893,10 @@ class GameScoreRequest(BaseModel):
     player_name: str = "Nixon (Ext 1001)"
     estate_id: str = "11111111-1111-1111-1111-111111111101"
     score: int
+app.router.routes = [
+    r for r in app.router.routes
+    if getattr(r, "path", None) not in {"/api/v1/calls/token", "/v1/games/{slug}/score", "/v1/games/{slug}/leaderboard"}
+]
 
 @app.post("/api/v1/calls/token")
 def create_mesh_call_token(req: MeshCallRequest):
