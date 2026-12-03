@@ -995,3 +995,158 @@ def submit_game_score(slug: str, req: GameScoreRequest):
     })
     return get_game_leaderboard(slug)
 
+# ==============================================================================
+# SPRINT 6: RESIDENT ONBOARDING, PHONE OTP & 4-DIGIT PIN AUTH
+# ==============================================================================
+import random
+
+class OtpRequest(BaseModel):
+    phone_number: str
+
+class RegisterResidentRequest(BaseModel):
+    full_name: str
+    phone_number: str
+    otp_code: str
+    pin: str
+    estate_id: str = "11111111-1111-1111-1111-111111111101"
+
+class LoginPinRequest(BaseModel):
+    phone_number: str
+    pin: str
+
+def _normalize_ke_phone(raw: str) -> str:
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if digits.startswith("0") and len(digits) == 10:
+        return "254" + digits[1:]
+    if digits.startswith(("7", "1")) and len(digits) == 9:
+        return "254" + digits
+    return digits
+
+def _hash_pin(pin: str) -> str:
+    return hashlib.sha256(f"naxneti:{pin.strip()}".encode()).hexdigest()
+
+def _next_available_extension() -> str:
+    res = supabase.table("users").select("extension").execute()
+    used = {str(r.get("extension")) for r in (res.data or []) if r.get("extension")}
+    reserved = {"1000", "1001", "2001", "9999"}
+    for ext in range(1002, 9999):
+        candidate = str(ext)
+        if candidate not in used and candidate not in reserved:
+            return candidate
+    return str(random.randint(5000, 8999))
+
+@app.post("/v1/auth/request-otp")
+def request_resident_otp(req: OtpRequest):
+    phone = _normalize_ke_phone(req.phone_number)
+    if len(phone) < 12:
+        raise HTTPException(status_code=400, detail="Enter a valid Kenyan phone number (07... or 01...)")
+    code = f"{random.randint(1000, 9999)}"
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    supabase.table("otp_codes").upsert({
+        "phone": phone,
+        "code": code,
+        "expires_at": expires,
+    }).execute()
+
+    sms_sent = False
+    if AT_API_KEY and AT_USERNAME != "sandbox":
+        try:
+            requests.post(
+                "https://africastalking.com",
+                headers={"apiKey": AT_API_KEY, "Accept": "application/json"},
+                data={"username": AT_USERNAME, "to": f"+{phone}", "message": f"NaxNeti Verification Code: {code}"},
+                timeout=8,
+            )
+            sms_sent = True
+        except Exception:
+            sms_sent = False
+
+    return {
+        "status": "OTP_SENT",
+        "phone": phone,
+        "sms_sent": sms_sent,
+        "test_otp": code if not sms_sent else None,
+        "message": f"Verification code sent to +{phone}" if sms_sent else f"Test Mode OTP: {code}",
+    }
+
+@app.post("/v1/auth/register")
+def register_resident(req: RegisterResidentRequest):
+    phone = _normalize_ke_phone(req.phone_number)
+    if len(req.pin.strip()) != 4 or not req.pin.strip().isdigit():
+        raise HTTPException(status_code=400, detail="PIN must be exactly 4 digits")
+    if not req.full_name.strip():
+        raise HTTPException(status_code=400, detail="Enter your full name")
+
+    otp_res = supabase.table("otp_codes").select("code").eq("phone", phone).limit(1).execute()
+    if not otp_res.data or str(otp_res.data[0]["code"]) != req.otp_code.strip():
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
+
+    existing = supabase.table("users").select("*").eq("phone", phone).limit(1).execute()
+    pin_hashed = _hash_pin(req.pin)
+
+    if existing.data:
+        user = existing.data[0]
+        ext = user.get("extension") or _next_available_extension()
+        upd = supabase.table("users").update({
+            "display_name": req.full_name.strip(),
+            "estate_id": req.estate_id,
+            "pin_hash": pin_hashed,
+            "extension": ext,
+        }).eq("id", user["id"]).execute()
+        saved = upd.data[0] if upd.data else user
+    else:
+        user_id = str(uuid.uuid4())
+        ext = _next_available_extension()
+        new_user = {
+            "id": user_id,
+            "phone": phone,
+            "display_name": req.full_name.strip(),
+            "extension": ext,
+            "estate_id": req.estate_id,
+            "wallet_balance": 0.0,
+            "subscription_active": True,
+            "role": "RESIDENT",
+            "pin_hash": pin_hashed,
+        }
+        ins = supabase.table("users").insert(new_user).execute()
+        saved = ins.data[0] if ins.data else new_user
+
+    estate_name = "Buruburu Phase 3" if req.estate_id.endswith("02") else "Umoja 1 Estate"
+    return {
+        "status": "REGISTERED",
+        "user": {
+            "id": saved["id"],
+            "phone": saved["phone"],
+            "display_name": saved["display_name"],
+            "extension": saved["extension"],
+            "estate_id": saved["estate_id"],
+            "estate_name": estate_name,
+        },
+        "message": f"Welcome {saved['display_name']}! Your NaxNeti VoIP Ext is {saved['extension']}",
+    }
+
+@app.post("/v1/auth/login")
+def login_resident_pin(req: LoginPinRequest):
+    phone = _normalize_ke_phone(req.phone_number)
+    res = supabase.table("users").select("*").eq("phone", phone).limit(1).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Phone number not registered. Tap Register to create your account.")
+    user = res.data[0]
+    if user.get("pin_hash") != _hash_pin(req.pin):
+        raise HTTPException(status_code=401, detail="Incorrect 4-digit PIN")
+
+    estate_id = str(user.get("estate_id") or "11111111-1111-1111-1111-111111111101")
+    estate_name = "Buruburu Phase 3" if estate_id.endswith("02") else "Umoja 1 Estate"
+    return {
+        "status": "AUTHENTICATED",
+        "user": {
+            "id": user["id"],
+            "phone": user["phone"],
+            "display_name": user.get("display_name") or "Resident",
+            "extension": user.get("extension") or "1002",
+            "estate_id": estate_id,
+            "estate_name": estate_name,
+        },
+        "message": f"Karibu {user.get('display_name') or 'Resident'} (Ext {user.get('extension')})",
+    }
+
