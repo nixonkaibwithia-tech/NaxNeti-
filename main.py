@@ -1150,3 +1150,83 @@ def login_resident_pin(req: LoginPinRequest):
         "message": f"Karibu {user.get('display_name') or 'Resident'} (Ext {user.get('extension')})",
     }
 
+# ==============================================================================
+# SPRINT 7: LIVE INCOMING CALL RINGING & WEBRTC SIGNALING
+# ==============================================================================
+class CallInitiateRequest(BaseModel):
+    caller_ext: str
+    caller_name: str = "Resident"
+    callee_ext: str
+    offer_sdp: Dict[str, Any]
+
+class CallAnswerRequest(BaseModel):
+    answer_sdp: Dict[str, Any]
+
+class CallIceRequest(BaseModel):
+    role: str
+    candidate: Dict[str, Any]
+
+@app.post("/v1/calls/invite")
+def initiate_webrtc_call(req: CallInitiateRequest):
+    call_id = str(uuid.uuid4())
+    supabase.table("call_sessions").update({"status": "ENDED"}).eq("callee_ext", req.callee_ext.strip()).eq("status", "RINGING").execute()
+    row = {
+        "id": call_id,
+        "caller_ext": req.caller_ext.strip(),
+        "caller_name": req.caller_name.strip() or f"Ext {req.caller_ext}",
+        "callee_ext": req.callee_ext.strip(),
+        "status": "RINGING",
+        "offer_sdp": req.offer_sdp,
+        "caller_ice": [],
+        "callee_ice": [],
+    }
+    supabase.table("call_sessions").insert(row).execute()
+    return {"status": "RINGING", "call_id": call_id}
+
+@app.get("/v1/calls/incoming/{extension}")
+def check_incoming_call(extension: str):
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat()
+    res = (
+        supabase.table("call_sessions")
+        .select("*")
+        .eq("callee_ext", extension.strip())
+        .eq("status", "RINGING")
+        .gte("created_at", cutoff)
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    return {"incoming": res.data[0] if res.data else None}
+
+@app.get("/v1/calls/{call_id}")
+def get_call_state(call_id: str):
+    res = supabase.table("call_sessions").select("*").eq("id", call_id).limit(1).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Call session not found")
+    return {"call": res.data[0]}
+
+@app.post("/v1/calls/{call_id}/answer")
+def answer_webrtc_call(call_id: str, req: CallAnswerRequest):
+    upd = (
+        supabase.table("call_sessions")
+        .update({"status": "CONNECTED", "answer_sdp": req.answer_sdp, "updated_at": datetime.now(timezone.utc).isoformat()})
+        .eq("id", call_id)
+        .execute()
+    )
+    return {"status": "CONNECTED", "call": upd.data[0] if upd.data else None}
+
+@app.post("/v1/calls/{call_id}/ice")
+def append_webrtc_ice(call_id: str, req: CallIceRequest):
+    res = supabase.table("call_sessions").select("caller_ice,callee_ice").eq("id", call_id).limit(1).execute()
+    if not res.data:
+        return {"status": "IGNORED"}
+    field = "caller_ice" if req.role == "caller" else "callee_ice"
+    existing = res.data[0].get(field) or []
+    existing.append(req.candidate)
+    supabase.table("call_sessions").update({field: existing}).eq("id", call_id).execute()
+    return {"status": "OK"}
+
+@app.post("/v1/calls/{call_id}/end")
+def end_webrtc_call(call_id: str):
+    supabase.table("call_sessions").update({"status": "ENDED", "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", call_id).execute()
+    return {"status": "ENDED"}
