@@ -1185,18 +1185,28 @@ def initiate_webrtc_call(req: CallInitiateRequest):
 
 @app.get("/v1/calls/incoming/{extension}")
 def check_incoming_call(extension: str):
-    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat()
     res = (
         supabase.table("call_sessions")
         .select("*")
         .eq("callee_ext", extension.strip())
         .eq("status", "RINGING")
-        .gte("created_at", cutoff)
         .order("created_at", desc=True)
         .limit(1)
         .execute()
     )
-    return {"incoming": res.data[0] if res.data else None}
+    if not res.data:
+        return {"incoming": None}
+    row = res.data[0]
+    created_str = row.get("created_at")
+    if created_str:
+        try:
+            created_dt = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+            if (datetime.now(timezone.utc) - created_dt).total_seconds() > 60:
+                return {"incoming": None}
+        except Exception:
+            pass
+    return {"incoming": row}
+
 
 @app.get("/v1/calls/{call_id}")
 def get_call_state(call_id: str):
